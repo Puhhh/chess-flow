@@ -1,0 +1,100 @@
+name: Build Chess Flow
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 30
+    outputs:
+      tag: ${{ steps.package.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the application and test
+        run: |
+          set -euo pipefail
+          swift --version
+          sh scripts/build-app.sh
+          sh scripts/swift.sh test
+
+      - name: Package and verify
+        id: package
+        run: |
+          set -euo pipefail
+          app='dist/Chess Flow.app'
+          version=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist")
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tag="v$version"
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "$tag" ]]; then
+            echo "Tag $GITHUB_REF_NAME does not match app version $version."
+            exit 1
+          fi
+
+          out="$RUNNER_TEMP/chess-flow-release"
+          mkdir "$out"
+          zip="ChessFlow-$tag-macos-arm64.zip"
+          ditto -c -k --sequesterRsrc --keepParent "$app" "$out/$zip"
+          extracted=$(mktemp -d)
+          ditto -x -k "$out/$zip" "$extracted"
+          extracted_app="$extracted/Chess Flow.app"
+          codesign --verify --deep --strict "$extracted_app"
+          executable=$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$extracted_app/Contents/Info.plist")
+          [[ "$executable" == ChessFlow ]]
+          [[ "$(lipo -archs "$extracted_app/Contents/MacOS/$executable")" == arm64 ]]
+          [[ ! -e "$extracted_app/Contents/MacOS/ChessTrainer" ]]
+          printf 'uci\nisready\nquit\n' | "$extracted_app/Contents/Resources/Engine/stockfish" > "$extracted/uci.txt"
+          grep -qx 'readyok' "$extracted/uci.txt"
+
+          cd "$out"
+          shasum -a 256 "$zip" > SHA256SUMS
+          printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: chess-flow-macos-arm64
+          path: ${{ runner.temp }}/chess-flow-release/*
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: chess-flow-macos-arm64
+          path: release
+
+      - name: Publish the verified build
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP_TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          set -euo pipefail
+          [[ "$APP_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && "$APP_TAG" == "$GITHUB_REF_NAME" ]]
+          state=$(gh api "repos/$GITHUB_REPOSITORY/compare/$GITHUB_SHA...main" --jq .status)
+          [[ "$state" == identical || "$state" == ahead ]]
+          zip="ChessFlow-$APP_TAG-macos-arm64.zip"
+          sha256sum "$zip" | cmp - SHA256SUMS
+          gh release create "$APP_TAG" "$zip" SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "Chess Flow ${APP_TAG#v}" \
+            --notes "macOS 14+ · Apple Silicon · ad-hoc подпись. [Инструкция по установке](https://github.com/$GITHUB_REPOSITORY#установка)"
